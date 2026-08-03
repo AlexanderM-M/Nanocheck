@@ -53,8 +53,13 @@ nanocheck never changes, deletes, indexes or rewrites sequencing data.
 Clone the repository and install it into a virtual environment:
 
 ```bash
-python -m pip install -e ".[pod5]"
+python -m pip install ".[pod5]"
 ```
+
+Here, `.` means "install the project in the current directory" and `[pod5]`
+adds raw POD5 support. The installation step creates the `nanocheck` command
+and installs its Python dependencies. The editable `-e` form is only needed
+when developing nanocheck itself.
 
 POD5 support is optional so that BAM/FASTQ-only checks remain lightweight:
 
