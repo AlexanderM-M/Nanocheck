@@ -122,5 +122,4 @@ python -m pip install -e ".[test,pod5]"
 pytest
 ```
 
-nanocheck is independent of Oxford Nanopore Technologies and is not an official
-ONT product.
+nanocheck is independent of Oxford Nanopore Technologie.
