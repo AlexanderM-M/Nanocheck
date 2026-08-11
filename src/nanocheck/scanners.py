@@ -10,8 +10,8 @@ from typing import TextIO
 
 import pysam
 
+from .idstore import SQLiteIdStore
 from .models import FileScan, Finding
-
 
 _HEADER_VALUE_RE = re.compile(r"(?:^|\s)([A-Za-z0-9_]+)=([^\s]*)")
 _RUN_ID_RE = re.compile(r"(?:^|\s)runid=([^\s]+)")
@@ -33,10 +33,20 @@ def _finding(
     return Finding(severity, code, message, str(path), dict(details))
 
 
-def scan_bam(path: Path) -> FileScan:
+def _scan_result(path: Path, kind: str, id_store: SQLiteIdStore | None) -> FileScan:
+    if id_store is None:
+        return FileScan(path=path, kind=kind)
+    return FileScan(
+        path=path,
+        kind=kind,
+        read_ids=id_store.new_set(path, "read"),
+        source_read_ids=id_store.new_set(path, "source"),
+    )
+
+
+def scan_bam(path: Path, id_store: SQLiteIdStore | None = None) -> FileScan:
     """Scan a BAM without requiring an index or reference."""
-    result = FileScan(path=path, kind="bam")
-    primary_ids: set[str] = set()
+    result = _scan_result(path, "bam", id_store)
     duplicate_primary_ids: set[str] = set()
     missing_tags = {tag: 0 for tag in ("RG", "st", "du")}
     partial_mod_tags = 0
@@ -101,9 +111,8 @@ def scan_bam(path: Path) -> FileScan:
                     )
 
                 read_id = record.query_name
-                if read_id in primary_ids:
+                if read_id in result.read_ids:
                     duplicate_primary_ids.add(read_id)
-                primary_ids.add(read_id)
                 result.read_ids.add(read_id)
 
                 source_id = record.get_tag("pi") if record.has_tag("pi") else read_id
@@ -125,7 +134,9 @@ def scan_bam(path: Path) -> FileScan:
         )
         return result
 
-    result.metrics.update({f"missing_{tag}": count for tag, count in missing_tags.items()})
+    result.metrics.update(
+        {f"missing_{tag}": count for tag, count in missing_tags.items()}
+    )
     if duplicate_primary_ids:
         result.findings.append(
             _finding(
@@ -173,9 +184,9 @@ def _open_fastq(path: Path) -> TextIO:
     return path.open("rt", encoding="utf-8", newline="")
 
 
-def scan_fastq(path: Path) -> FileScan:
+def scan_fastq(path: Path, id_store: SQLiteIdStore | None = None) -> FileScan:
     """Scan single-line or wrapped FASTQ records."""
-    result = FileScan(path=path, kind="fastq")
+    result = _scan_result(path, "fastq", id_store)
     duplicate_ids: set[str] = set()
 
     try:
@@ -251,9 +262,9 @@ def scan_fastq(path: Path) -> FileScan:
     return result
 
 
-def scan_pod5(path: Path) -> FileScan:
+def scan_pod5(path: Path, id_store: SQLiteIdStore | None = None) -> FileScan:
     """Scan POD5 read IDs and run metadata when the optional dependency exists."""
-    result = FileScan(path=path, kind="pod5")
+    result = _scan_result(path, "pod5", id_store)
     try:
         import pod5  # type: ignore[import-not-found]
     except ImportError:
@@ -289,7 +300,7 @@ def scan_pod5(path: Path) -> FileScan:
                     result.add_metadata(
                         "sample_id", getattr(run_info, "sample_id", None)
                     )
-    except Exception as exc:  # POD5 exposes several Arrow-specific exception types.
+    except Exception as exc:  # noqa: BLE001 - POD5 exposes Arrow exception types.
         result.complete = False
         result.findings.append(
             _finding("error", "pod5.unreadable", f"POD5 scan failed: {exc}", path)
@@ -297,7 +308,7 @@ def scan_pod5(path: Path) -> FileScan:
     return result
 
 
-def scan_sample_sheet(path: Path) -> FileScan:
+def scan_sample_sheet(path: Path, id_store: SQLiteIdStore | None = None) -> FileScan:
     """Validate structural rules that are safe to check without MinKNOW."""
     result = FileScan(path=path, kind="sample_sheet")
     required = {"experiment_id", "kit"}
@@ -346,7 +357,10 @@ def scan_sample_sheet(path: Path) -> FileScan:
         result.complete = False
         result.findings.append(
             _finding(
-                "error", "samplesheet.unreadable", f"sample sheet scan failed: {exc}", path
+                "error",
+                "samplesheet.unreadable",
+                f"sample sheet scan failed: {exc}",
+                path,
             )
         )
         return result
@@ -373,7 +387,9 @@ def scan_sample_sheet(path: Path) -> FileScan:
                 values=sorted(experiment_ids),
             )
         )
-    if rows and not all(row.get("flow_cell_id") or row.get("position_id") for row in rows):
+    if rows and not all(
+        row.get("flow_cell_id") or row.get("position_id") for row in rows
+    ):
         result.findings.append(
             _finding(
                 "error",

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
+from .idstore import SQLiteIdStore
 from .models import AuditReport, FileScan, Finding
 from .scanners import scan_bam, scan_fastq, scan_pod5, scan_sample_sheet
 
-
-Scanner = Callable[[Path], FileScan]
+Scanner = Callable[..., FileScan]
 
 
 def _file_kind(path: Path) -> tuple[str, Scanner] | None:
@@ -45,7 +45,35 @@ def _metadata_union(scans: list[FileScan], key: str) -> set[str]:
     return values
 
 
-def _cross_file_findings(scans: list[FileScan]) -> tuple[list[Finding], dict]:
+def _union_count(
+    scans: list[FileScan], attribute: str, store: SQLiteIdStore | None
+) -> int:
+    sets = [getattr(scan, attribute) for scan in scans]
+    if store is not None:
+        return store.union_count(sets)
+    return len(set().union(*sets)) if sets else 0
+
+
+def _difference(
+    left: list[FileScan],
+    right: list[FileScan],
+    left_attribute: str,
+    right_attribute: str,
+    store: SQLiteIdStore | None,
+) -> tuple[int, list[str]]:
+    left_sets = [getattr(scan, left_attribute) for scan in left]
+    right_sets = [getattr(scan, right_attribute) for scan in right]
+    if store is not None:
+        return store.difference(left_sets, right_sets)
+    left_values = set().union(*left_sets) if left_sets else set()
+    right_values = set().union(*right_sets) if right_sets else set()
+    values = left_values - right_values
+    return len(values), sorted(values)[:20]
+
+
+def _cross_file_findings(
+    scans: list[FileScan], store: SQLiteIdStore | None = None
+) -> tuple[list[Finding], dict]:
     findings: list[Finding] = []
     complete_scans = [scan for scan in scans if scan.complete]
 
@@ -81,29 +109,31 @@ def _cross_file_findings(scans: list[FileScan]) -> tuple[list[Finding], dict]:
     pod5_scans = [scan for scan in complete_scans if scan.kind == "pod5"]
     bam_scans = [scan for scan in complete_scans if scan.kind == "bam"]
     fastq_scans = [scan for scan in complete_scans if scan.kind == "fastq"]
-    raw_ids = set().union(*(scan.read_ids for scan in pod5_scans)) if pod5_scans else set()
     base_scans = bam_scans if bam_scans else fastq_scans
-    called_source_ids = (
-        set().union(*(scan.source_read_ids for scan in base_scans)) if base_scans else set()
-    )
+    raw_count = _union_count(pod5_scans, "read_ids", store)
+    called_count = _union_count(base_scans, "source_read_ids", store)
     reconciliation: dict[str, object] = {"performed": False}
-    if raw_ids and called_source_ids:
-        missing = raw_ids - called_source_ids
-        unknown = called_source_ids - raw_ids
+    if raw_count and called_count:
+        missing, missing_examples = _difference(
+            pod5_scans, base_scans, "read_ids", "source_read_ids", store
+        )
+        unknown, unknown_examples = _difference(
+            base_scans, pod5_scans, "source_read_ids", "read_ids", store
+        )
         reconciliation = {
             "performed": True,
-            "raw_reads": len(raw_ids),
-            "basecalled_source_reads": len(called_source_ids),
-            "raw_without_basecall": len(missing),
-            "basecalls_without_raw_source": len(unknown),
+            "raw_reads": raw_count,
+            "basecalled_source_reads": called_count,
+            "raw_without_basecall": missing,
+            "basecalls_without_raw_source": unknown,
         }
         if missing:
             findings.append(
                 Finding(
                     "warning",
                     "reads.raw_without_basecall",
-                    f"{len(missing):,} raw read IDs have no matching basecall",
-                    details={"examples": sorted(missing)[:20]},
+                    f"{missing:,} raw read IDs have no matching basecall",
+                    details={"examples": missing_examples},
                 )
             )
         if unknown:
@@ -111,8 +141,8 @@ def _cross_file_findings(scans: list[FileScan]) -> tuple[list[Finding], dict]:
                 Finding(
                     "warning",
                     "reads.basecall_without_raw",
-                    f"{len(unknown):,} basecalled source IDs are absent from the POD5 inputs",
-                    details={"examples": sorted(unknown)[:20]},
+                    f"{unknown:,} basecalled source IDs are absent from the POD5 inputs",
+                    details={"examples": unknown_examples},
                 )
             )
 
@@ -122,8 +152,8 @@ def _cross_file_findings(scans: list[FileScan]) -> tuple[list[Finding], dict]:
         "files_by_type": dict(sorted(counts.items())),
         "complete_files": sum(scan.complete for scan in scans),
         "reads_by_type": {
-            kind: len(
-                set().union(*(scan.read_ids for scan in scans if scan.kind == kind))
+            kind: _union_count(
+                [scan for scan in scans if scan.kind == kind], "read_ids", store
             )
             for kind in sorted(counts)
             if kind != "sample_sheet"
@@ -135,7 +165,7 @@ def _cross_file_findings(scans: list[FileScan]) -> tuple[list[Finding], dict]:
     return findings, summary
 
 
-def audit_path(path: Path) -> AuditReport:
+def audit_path(path: Path, id_store: str = "memory") -> AuditReport:
     """Audit one run directory or supported file."""
     root = path.resolve()
     if not root.exists():
@@ -143,7 +173,16 @@ def audit_path(path: Path) -> AuditReport:
         return AuditReport(root, [], [finding], {"files": 0, "files_by_type": {}})
 
     discovered = discover_files(root)
-    scans = [scanner(file_path) for file_path, scanner in discovered]
+    if id_store not in {"auto", "memory", "disk"}:
+        raise ValueError("id_store must be auto, memory, or disk")
+    if id_store == "auto":
+        total_bytes = sum(path.stat().st_size for path, _ in discovered)
+        id_store = "disk" if total_bytes >= 10 * 1024**3 else "memory"
+    store = SQLiteIdStore() if id_store == "disk" else None
+    scans = [
+        scanner(file_path, store) if store is not None else scanner(file_path)
+        for file_path, scanner in discovered
+    ]
     findings = [finding for scan in scans for finding in scan.findings]
     if not scans:
         findings.append(
@@ -155,7 +194,7 @@ def audit_path(path: Path) -> AuditReport:
         )
         summary = {"files": 0, "files_by_type": {}}
     else:
-        cross_findings, summary = _cross_file_findings(scans)
+        cross_findings, summary = _cross_file_findings(scans, store)
         findings.extend(cross_findings)
-    return AuditReport(root, scans, findings, summary)
-
+    summary["id_store"] = id_store
+    return AuditReport(root, scans, findings, summary, store)

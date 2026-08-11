@@ -13,6 +13,8 @@ def render_text(report: AuditReport) -> str:
     lines = [f"nanocheck: {report.root}", ""]
     summary = report.summary
     lines.append(f"Files inspected: {summary.get('files', 0):,}")
+    if summary.get("id_store"):
+        lines.append(f"ID store:        {summary['id_store']}")
     for kind, count in summary.get("files_by_type", {}).items():
         reads = summary.get("reads_by_type", {}).get(kind)
         suffix = f", {reads:,} unique reads" if reads is not None else ""

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import MutableSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-
 
 SEVERITY_ORDER = {"info": 0, "warning": 1, "error": 2}
 
@@ -40,8 +40,8 @@ class FileScan:
     path: Path
     kind: str
     records: int = 0
-    read_ids: set[str] = field(default_factory=set)
-    source_read_ids: set[str] = field(default_factory=set)
+    read_ids: MutableSet[str] = field(default_factory=set)
+    source_read_ids: MutableSet[str] = field(default_factory=set)
     metadata: dict[str, set[str]] = field(default_factory=dict)
     metrics: dict[str, int] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
@@ -86,6 +86,12 @@ class AuditReport:
     files: list[FileScan]
     findings: list[Finding]
     summary: dict[str, Any]
+    id_store: Any = field(default=None, repr=False)
+
+    def close(self) -> None:
+        if self.id_store is not None:
+            self.id_store.close()
+            self.id_store = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
