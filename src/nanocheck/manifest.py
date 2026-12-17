@@ -90,7 +90,10 @@ def _light_metadata(path: Path, kind: str) -> dict[str, Any]:
         scan = scan_pod5(path, store)  # type: ignore[arg-type]
     else:
         return {}
-    one = lambda key: ",".join(sorted(scan.metadata.get(key, set()))) or None
+
+    def one(key: str) -> str | None:
+        return ",".join(sorted(scan.metadata.get(key, set()))) or None
+
     return {
         "reads": scan.records,
         "sample": one("sample_id"),
@@ -100,7 +103,13 @@ def _light_metadata(path: Path, kind: str) -> dict[str, Any]:
     }
 
 
-def build_manifest(root: Path, checksum: str | None = None) -> dict[str, Any]:
+def build_manifest(
+    root: Path,
+    checksum: str | None = None,
+    *,
+    portable: bool = False,
+    exclude: Path | None = None,
+) -> dict[str, Any]:
     root = root.resolve()
     paths = (
         [root]
@@ -108,13 +117,18 @@ def build_manifest(root: Path, checksum: str | None = None) -> dict[str, Any]:
         else sorted(path for path in root.rglob("*") if path.is_file())
     )
     entries = []
+    excluded = exclude.resolve() if exclude else None
     for path in paths:
+        if path == excluded:
+            continue
         kind = _kind(path)
         metadata = _light_metadata(path, kind)
         relative = path.name if root.is_file() else str(path.relative_to(root))
         entries.append(
             {
-                "root": str(root.parent if root.is_file() else root),
+                "root": None
+                if portable
+                else str(root.parent if root.is_file() else root),
                 "path": relative,
                 "filename": path.name,
                 "type": kind,
@@ -126,7 +140,7 @@ def build_manifest(root: Path, checksum: str | None = None) -> dict[str, Any]:
         )
     return {
         "schema_version": "nanocheck-manifest/v1",
-        "root": str(root),
+        "root": None if portable else str(root),
         "files": entries,
     }
 
@@ -147,26 +161,78 @@ def serialize_manifest(manifest: dict[str, Any], output_format: str) -> str:
 
 
 def load_manifest(path: Path) -> list[dict[str, Any]]:
-    with path.open("rt", encoding="utf-8", newline="") as handle:
+    with path.open("rt", encoding="utf-8-sig", newline="") as handle:
         if path.suffix.lower() == ".json":
-            return json.load(handle)["files"]
-        return list(csv.DictReader(handle, delimiter="\t"))
+            document = json.load(handle)
+            if (
+                not isinstance(document, dict)
+                or document.get("schema_version") != "nanocheck-manifest/v1"
+            ):
+                raise ValueError("expected a nanocheck-manifest/v1 document")
+            entries = document.get("files")
+        else:
+            reader = csv.DictReader(handle, delimiter="\t", strict=True)
+            fields = reader.fieldnames or []
+            if not {"bytes", "path"} <= set(fields) or len(set(fields)) != len(fields):
+                raise ValueError(
+                    "invalid TSV header (expected unique path and bytes columns)"
+                )
+            entries = list(reader)
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("manifest must contain at least one file")
+    return entries
 
 
-def verify_manifest(path: Path) -> tuple[int, list[str]]:
+def verify_manifest(path: Path, root: Path | None = None) -> tuple[int, list[str]]:
     entries = load_manifest(path)
     issues: list[str] = []
-    for entry in entries:
-        target = Path(str(entry.get("root") or path.parent)) / str(entry["path"])
+    seen: set[Path] = set()
+    if root is not None and not root.is_dir():
+        raise ValueError(f"verification root is not a directory: {root}")
+    for number, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict) or None in entry:
+            raise ValueError(f"invalid manifest entry {number}")
+        relative = entry.get("path")
+        size = entry.get("bytes")
+        saved = entry.get("root")
+        if (
+            not isinstance(relative, str)
+            or not relative
+            or Path(relative).is_absolute()
+            or ".." in Path(relative).parts
+            or (saved is not None and not isinstance(saved, str))
+            or not isinstance(size, (str, int))
+            or not str(size).isascii()
+            or not str(size).isdigit()
+        ):
+            raise ValueError(f"invalid path, root or size in entry {number}")
+        algorithm = entry.get("checksum_algorithm") or ""
+        expected = entry.get("checksum") or ""
+        if (algorithm or expected) and (
+            algorithm not in ("sha256", "sha512")
+            or not isinstance(expected, str)
+            or len(expected) != hashlib.new(algorithm).digest_size * 2
+            or any(c not in "0123456789abcdefABCDEF" for c in expected)
+        ):
+            raise ValueError(f"invalid or incomplete checksum in entry {number}")
+        base = (root or (Path(saved) if saved else path.parent)).resolve()
+        target = base / relative
+        if not target.resolve().is_relative_to(base):
+            raise ValueError(f"path outside verification root: {relative}")
+        if target in seen:
+            raise ValueError(f"duplicate manifest entry: {relative}")
+        seen.add(target)
+        if root is None and saved and path.parent.resolve() != base:
+            local = path.parent / relative
+            if local.exists() and local.resolve() != target.resolve():
+                raise ValueError(
+                    f"ambiguous location for {relative}: recorded root is {base}. "
+                    "Use --root DIR to select the directory to verify."
+                )
         if not target.is_file():
             issues.append(f"missing: {target}")
-            continue
-        expected_size = int(entry["bytes"])
-        if target.stat().st_size != expected_size:
+        elif target.stat().st_size != int(size):
             issues.append(f"size mismatch: {target}")
-            continue
-        algorithm = entry.get("checksum_algorithm")
-        expected = entry.get("checksum")
-        if algorithm and expected and _checksum(target, str(algorithm)) != expected:
+        elif algorithm and _checksum(target, algorithm) != expected.lower():
             issues.append(f"checksum mismatch: {target}")
     return len(entries), issues

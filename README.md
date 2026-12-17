@@ -1,31 +1,105 @@
-# nanocheck
+# NanoCheck
 
-nanocheck is a read-only inspector for Oxford Nanopore run data. It checks that
-files are intact and mutually consistent, describes BAM contents, inventories
-cohorts, and creates verifiable handover manifests.
+[![Tests](https://github.com/AlexanderM-M/Nanocheck/actions/workflows/tests.yml/badge.svg)](https://github.com/AlexanderM-M/Nanocheck/actions/workflows/tests.yml)
+[![GitHub release](https://img.shields.io/github/v/release/AlexanderM-M/Nanocheck)](https://github.com/AlexanderM-M/Nanocheck/releases/latest)
+[![PyPI](https://img.shields.io/pypi/v/nanocheck)](https://pypi.org/project/nanocheck/)
+
+NanoCheck checks Oxford Nanopore run directories for damaged files, mixed runs
+and missing reads. It compares POD5, BAM, FASTQ and sample sheets without
+modifying the sequencing data.
+
+## Can I use these BAMs for an indexed analysis?
+
+Four files pass. The fifth has no readable index. NanoCheck can still scan it
+sequentially and include it in the HTML report.
+
+![Terminal demo of NanoCheck finding a missing index and writing a report for five synthetic BAMs](https://raw.githubusercontent.com/AlexanderM-M/Nanocheck/v0.4.0/docs/demo.gif)
 
 ```text
-nanocheck
-├── check       integrity and cross-file consistency
-├── summary     descriptive QC for one BAM
-├── cohort      many BAMs as one table
-├── manifest    file inventory and optional checksums
-└── verify      verify a saved manifest
+$ nanocheck ready demo --require modbase
+[PASS] demo/demo-01.bam
+[PASS] demo/demo-02.bam
+[PASS] demo/demo-03.bam
+[PASS] demo/demo-04.bam
+[FAIL] demo/demo-05.bam
+  - No readable BAM index.
+
+$ nanocheck report demo -o qc.html
+Wrote qc.html (5 BAM files)
 ```
 
-nanocheck never changes, indexes, or rewrites sequencing data.
+To reproduce this example, run the following commands in a checkout of this
+repository with Python 3.10 or later. The generator creates a new directory and
+deliberately leaves the fifth BAM unindexed.
+
+```bash
+python -m pip install .
+python examples/demo.py demo
+nanocheck ready demo --require modbase
+nanocheck report demo -o qc.html
+```
+
+`ready` returns 1 for this example. Run `report` separately and open
+`qc.html` in a browser. You can also [download the example report](https://raw.githubusercontent.com/AlexanderM-M/Nanocheck/v0.4.0/docs/example.html)
+and open the saved file offline.
+
+## Choosing a QC tool
+
+| Tool | Typical input | When to use it |
+| --- | --- | --- |
+| **NanoCheck** | ONT run directory or BAMs | Check that files belong together, reconcile raw and basecalled reads, and verify a data transfer. |
+| [NanoPlot](https://github.com/wdecoster/NanoPlot) | FASTQ, BAM or sequencing summary | Plot long-read length and quality distributions. |
+| [Cramino](https://github.com/wdecoster/cramino) | BAM or CRAM | Summarize read lengths, aligned yield and alignment identity. |
+| [pycoQC](https://github.com/a-slide/pycoQC) | Albacore or Guppy sequencing summary | Explore an ONT run in an interactive report. |
+| [samtools quickcheck](https://www.htslib.org/doc/samtools-quickcheck.html) | SAM, BAM or CRAM | Check headers and, for BAM and CRAM, the end-of-file block without scanning the middle. |
+| [MultiQC](https://github.com/MultiQC/MultiQC) | Logs and reports from supported tools | Combine results across samples and analysis steps. |
 
 ## Installation
 
+NanoCheck requires Python 3.10 or later. Run `nanocheck --version` to check
+your installation. The `ready` and `report` commands and portable manifests
+require version 0.4.0 or later.
+
 ```bash
-python -m pip install ".[pod5]"
+python -m pip install "nanocheck[pod5]"
 ```
 
 POD5 support is optional. For BAM/FASTQ-only use:
 
 ```bash
-python -m pip install .
+python -m pip install nanocheck
 ```
+
+## BAM readiness and HTML reports
+
+```bash
+nanocheck ready aligned/ --recursive --require st --require qs --json
+nanocheck report aligned/ --recursive -o run.html
+nanocheck report sample.bam --quick -o preview.html
+```
+
+`ready` checks for a reference dictionary, a coordinate-sorted header, records
+in coordinate order, a readable index, mapped primary reads and incomplete
+MM/ML pairs. It compares reference dictionaries across files. It does not
+rebuild an index or prove that every index entry is current.
+
+Use `--require` to check every primary read for a usable start time (`st`),
+Q-score (`qs`) or paired MM and ML tags (`modbase`). You can repeat this option.
+The modified-base check tests tag presence only.
+
+`report` writes a self-contained HTML file. Expand a BAM to see the checks,
+read lengths, Q-scores, barcode counts and estimated speed (sequence length
+divided by `du` in seconds). The yield plot assigns bases to the minute each
+read started. Reads without a usable `st` contribute to the total but have no
+position on the plot. Reports can include sample names, file names and errors.
+Check them before sharing.
+
+![The fifth demo BAM with its missing index, yield curve and read distributions](https://raw.githubusercontent.com/AlexanderM-M/Nanocheck/v0.4.0/docs/report.png)
+
+With at least five complete BAMs for a metric, NanoCheck flags values more
+than 1.5 interquartile ranges below the first quartile or above the third.
+It checks yield, N50, mean Q-score and mapped fraction. These flags describe
+the selected cohort and do not affect the exit status.
 
 ## Check
 
@@ -102,11 +176,34 @@ include available read and ONT metadata. JSON or TSV is selected from the output
 filename or explicitly with `--json`/`--tsv`. Verification always checks file
 sizes and checks hashes when the manifest contains them.
 
+To check a copy on another disk, select the destination explicitly.
+
+```bash
+nanocheck verify manifest.json --root /archive/project
+```
+
+Without `--root`, verification uses the recorded source. If a second copy
+exists beside the manifest, specify which directory to check. For transfers,
+you can omit the source directory from the manifest entirely.
+
+```bash
+nanocheck manifest project --portable --checksum sha256 -o project/files.json
+nanocheck verify /archive/project/files.json
+```
+
+A portable manifest resolves paths relative to its own directory. Use
+`-o` when saving it inside the project so NanoCheck can exclude the manifest
+itself. File names and sequencing metadata are still included.
+
 ## Exit status
 
 Commands return `1` for errors. `check --strict` also returns `1` for warnings.
 `cohort` returns `1` for unreadable BAMs, an empty selection, or mixed reference
 dictionaries.
+
+`ready` returns `1` for unmet requirements. `report` returns `1` for unreadable
+BAMs, mixed reference dictionaries or an empty selection. A missing index
+alone does not prevent reporting. Empty or malformed manifests fail verification.
 
 ## Development
 
@@ -115,4 +212,11 @@ python -m pip install -e ".[test,pod5]"
 pytest
 ```
 
-nanocheck is independent of Oxford Nanopore Technologie.
+To rebuild the terminal GIF, run `python examples/record_demo.py` with
+`rsvg-convert` and ImageMagick's `convert` on your PATH.
+
+The package and CLI read their version from `src/nanocheck/__init__.py`.
+Use a matching GitHub release tag of the form `vX.Y.Z`. The publishing workflow
+compares the tag with the installed package and CLI before uploading to PyPI.
+
+NanoCheck is independent of Oxford Nanopore Technologies.

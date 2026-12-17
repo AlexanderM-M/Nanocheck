@@ -17,14 +17,39 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install build tools
-        run: python -m pip install --upgrade build twine
+      - name: Install test and build tools
+        run: python -m pip install --upgrade ".[test,pod5]" build twine
+
+      - name: Check release tag against the source version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'PY'
+          import os
+          from nanocheck import __version__
+          expected = f"v{__version__}"
+          if os.environ["RELEASE_TAG"] != expected:
+              raise SystemExit(f"GitHub release tag must be {expected}")
+          PY
+
+      - name: Run tests
+        run: pytest
 
       - name: Build distributions
         run: python -m build
 
       - name: Check distributions
         run: python -m twine check dist/*
+
+      - name: Check installed wheel metadata and CLI against the release
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python -m venv /tmp/nanocheck-smoke
+          /tmp/nanocheck-smoke/bin/python -m pip install dist/*.whl
+          version=$(/tmp/nanocheck-smoke/bin/python -c 'from importlib.metadata import version; print(version("nanocheck"))')
+          test "$RELEASE_TAG" = "v$version"
+          test "$(/tmp/nanocheck-smoke/bin/nanocheck --version)" = "nanocheck $version"
 
       - name: Store distributions
         uses: actions/upload-artifact@v4

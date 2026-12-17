@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nanocheck"
-version = "0.3.0"
+dynamic = ["version"]
 description = "Read-only consistency checks for Oxford Nanopore run directories."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -17,7 +17,6 @@ classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",
   "Intended Audience :: Science/Research",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
@@ -41,6 +40,13 @@ all = [
 
 [project.scripts]
 nanocheck = "nanocheck.cli:main"
+
+[project.urls]
+Repository = "https://github.com/AlexanderM-M/Nanocheck"
+Issues = "https://github.com/AlexanderM-M/Nanocheck/issues"
+
+[tool.hatch.version]
+path = "src/nanocheck/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/nanocheck"]

@@ -84,8 +84,16 @@ def _n50(histogram: Counter[int], bases: int) -> int | None:
     return None
 
 
+def _number_tag(record: pysam.AlignedSegment, tag: str) -> float | None:
+    try:
+        value = float(record.get_tag(tag))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def summarize_bam(
-    path: Path, quick: bool = False, limit: int = 100_000
+    path: Path, quick: bool = False, limit: int = 100_000, *, details: bool = False
 ) -> dict[str, Any]:
     path = path.resolve()
     result: dict[str, Any] = {
@@ -116,6 +124,13 @@ def summarize_bam(
     samples: set[str] = set()
     barcodes: set[str] = set()
     basecallers: set[str] = set()
+    quality_bins: Counter[int] = Counter()
+    speed_bins: Counter[int] = Counter()
+    length_bins: Counter[int] = Counter()
+    barcode_counts: Counter[str] = Counter()
+    group_barcodes: dict[str, str] = {}
+    previous_position = (-1, -1)
+    ordered = True
     qscore_sum = 0.0
     qscore_count = 0
     mapq_sum = 0
@@ -136,6 +151,7 @@ def summarize_bam(
                 for item in header.get("SQ", [])
                 if item.get("SN")
             ]
+            index_readable = bam.has_index() if details else False
             for group in header.get("RG", []):
                 if group.get("PU"):
                     flow_cells.add(str(group["PU"]))
@@ -143,6 +159,9 @@ def summarize_bam(
                     samples.add(str(group["LB"]))
                 if group.get("SM"):
                     barcodes.add(str(group["SM"]))
+                label = str(group.get("SM", ""))
+                if re.fullmatch(r"barcode[0-9]+|unclassified", label, re.IGNORECASE):
+                    group_barcodes[str(group.get("ID"))] = label
                 description = str(group.get("DS", ""))
                 for key, regex in _DS_FIELDS.items():
                     if match := regex.search(description):
@@ -155,6 +174,18 @@ def summarize_bam(
 
             for record in bam.fetch(until_eof=True):
                 result["sampled_records"] += 1
+                if details:
+                    # Unplaced records belong at the end, including unmapped reads
+                    # with no reference. Placed unmapped reads keep their position.
+                    position = (
+                        record.reference_id
+                        if record.reference_id >= 0
+                        else len(contigs),
+                        record.reference_start,
+                    )
+                    if position < previous_position:
+                        ordered = False
+                    previous_position = position
                 if record.is_secondary:
                     secondary += 1
                 elif record.is_supplementary:
@@ -172,8 +203,26 @@ def summarize_bam(
                     lengths[length] += 1
                     total_bases += length
                     if record.has_tag("qs"):
-                        qscore_sum += float(record.get_tag("qs"))
-                        qscore_count += 1
+                        score = _number_tag(record, "qs")
+                        if score is not None and 0 <= score <= 255:
+                            qscore_sum += score
+                            qscore_count += 1
+                            if details:
+                                quality_bins[int(score)] += 1
+                    if details:
+                        length_bins[length.bit_length()] += 1
+                        if record.has_tag("du"):
+                            duration = _number_tag(record, "du")
+                            if duration and duration > 0 and length:
+                                speed = length / duration
+                                if math.isfinite(speed):
+                                    speed_bins[min(20, int(speed / 50))] += 1
+                        barcode = None
+                        if record.has_tag("BC"):
+                            barcode = str(record.get_tag("BC")).strip()
+                        if not barcode and record.has_tag("RG"):
+                            barcode = group_barcodes.get(str(record.get_tag("RG")))
+                        barcode_counts[barcode or "Unassigned"] += 1
                     has_mm = record.has_tag("MM") or record.has_tag("Mm")
                     has_ml = record.has_tag("ML") or record.has_tag("Ml")
                     mm += has_mm
@@ -270,6 +319,17 @@ def summarize_bam(
             else [],
         }
     )
+    if details:
+        result.update(
+            index_readable=index_readable,
+            observed_order=ordered,
+            quality_bins=dict(sorted(quality_bins.items())),
+            speed_bins=dict(sorted(speed_bins.items())),
+            length_bins=dict(sorted(length_bins.items())),
+            barcode_counts=dict(barcode_counts.most_common()),
+            qscore_reads=qscore_count,
+            timed_reads=sum(bucket[0] for bucket in timeline.values()),
+        )
     if quick:
         try:
             pysam.quickcheck(str(path))

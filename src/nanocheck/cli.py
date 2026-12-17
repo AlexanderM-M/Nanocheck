@@ -12,7 +12,9 @@ from . import __version__
 from .audit import audit_path
 from .bam_summary import summarize_bam
 from .cohort import cohort_issues, render_cohort, serialize_cohort, summarize_cohort
+from .html_report import render_html
 from .manifest import build_manifest, serialize_manifest, verify_manifest
+from .readiness import inspect_bams, readiness
 from .report import render_text
 from .summary_report import render_summary
 
@@ -70,8 +72,39 @@ def build_parser() -> argparse.ArgumentParser:
             f"--{name}", action="store_const", const=name, dest="format"
         )
 
+    report = commands.add_parser(
+        "report", help="create a self-contained HTML BAM report"
+    )
+    ready = commands.add_parser(
+        "ready", help="check BAMs for indexed alignment workflows"
+    )
+    for command in (report, ready):
+        command.add_argument("paths", nargs="+", type=Path, metavar="BAM_OR_DIR")
+        command.add_argument(
+            "--recursive", action="store_true", help="include subdirectories"
+        )
+    report.add_argument(
+        "--output", "-o", required=True, type=Path, metavar="REPORT.html"
+    )
+    report.add_argument(
+        "--quick", action="store_true", help="sample up to 100,000 records per BAM"
+    )
+    ready.add_argument("--json", action="store_true", help="write JSON to stdout")
+    ready.add_argument(
+        "--require",
+        choices=("qs", "st", "modbase"),
+        action="append",
+        default=[],
+        help="require a tag on every primary read (repeatable, modbase requires MM and ML)",
+    )
+
     manifest = commands.add_parser("manifest", help="inventory sequencing files")
     manifest.add_argument("path", type=Path)
+    manifest.add_argument(
+        "--portable",
+        action="store_true",
+        help="resolve files relative to the manifest on verification",
+    )
     manifest.add_argument("--checksum", choices=("sha256", "sha512"))
     manifest.add_argument("--output", "-o", type=Path)
     manifest_format = manifest.add_mutually_exclusive_group()
@@ -84,6 +117,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     verify = commands.add_parser("verify", help="verify a nanocheck manifest")
     verify.add_argument("manifest", type=Path)
+    verify.add_argument(
+        "--root",
+        type=Path,
+        metavar="DIR",
+        help="verify this directory instead of the saved source",
+    )
     return parser
 
 
@@ -165,24 +204,87 @@ def _run_manifest(args: argparse.Namespace) -> int:
     if not args.path.exists():
         print(f"nanocheck: path does not exist: {args.path}", file=sys.stderr)
         return 1
-    manifest = build_manifest(args.path, checksum=args.checksum)
+    if args.output and (
+        args.output.resolve() == args.path.resolve()
+        or args.output.is_symlink()
+        or (
+            args.output.exists() and args.output.suffix.lower() not in {".json", ".tsv"}
+        )
+    ):
+        raise ValueError(
+            f"refusing to overwrite input or non-manifest file: {args.output}"
+        )
+    manifest = build_manifest(
+        args.path, checksum=args.checksum, portable=args.portable, exclude=args.output
+    )
+    if not manifest["files"]:
+        raise ValueError("no files to inventory")
     output_format = _output_format(args.output, args.format, "tsv")
     _write(serialize_manifest(manifest, output_format), args.output)
     return 0
 
 
-def _run_verify(path: Path) -> int:
+def _run_verify(path: Path, root: Path | None) -> int:
     try:
-        count, issues = verify_manifest(path)
-    except (OSError, ValueError, KeyError) as exc:
+        count, issues = verify_manifest(path, root)
+    except (OSError, ValueError, KeyError, csv.Error, RuntimeError) as exc:
         print(f"nanocheck: cannot read manifest: {exc}", file=sys.stderr)
         return 1
     if issues:
         print("\n".join(f"[ERROR] {issue}" for issue in issues))
         print(f"Verification failed: {len(issues)} problem(s) across {count} files")
         return 1
-    print(f"Verified {count} file(s)")
+    location = f"under {root.resolve()}" if root else "using manifest paths"
+    print(f"Verified {count} file(s) {location}")
     return 0
+
+
+def _run_inspection(args: argparse.Namespace) -> int:
+    report = args.command == "report"
+    if report:
+        if args.output.suffix.lower() not in {".html", ".htm"}:
+            raise ValueError("report output must end in .html or .htm")
+        if args.output.exists():
+            raise ValueError(f"report already exists: {args.output}")
+    rows = inspect_bams(args.paths, args.recursive, quick=report and args.quick)
+    issues = cohort_issues(rows)
+    failed = any(row["errors"] for row in rows) or any(
+        item.startswith("mixed reference") for item in issues
+    )
+    if report:
+        html = render_html(rows, issues)
+        with args.output.open("x", encoding="utf-8") as handle:
+            handle.write(html)
+        print(f"Wrote {args.output} ({len(rows)} BAM files)")
+        return int(failed)
+
+    files = [
+        {"path": row["path"], "problems": readiness(row, args.require)} for row in rows
+    ]
+    failed = failed or any(item["problems"] for item in files)
+    if args.json:
+        print(
+            json.dumps(
+                {"ready": not failed, "files": files, "cohort": issues}, indent=2
+            )
+        )
+    else:
+        for item in files:
+            label = "FAIL" if item["problems"] else "PASS"
+            path = Path(item["path"])
+            shown = (
+                path.relative_to(Path.cwd())
+                if path.is_relative_to(Path.cwd())
+                else path
+            )
+            print(f"[{label}] {shown}")
+            for problem in item["problems"]:
+                print(f"  - {problem}")
+        for issue in issues:
+            print(
+                f"[{'FAIL' if issue.startswith('mixed reference') else 'WARN'}] {issue}"
+            )
+    return int(failed)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -193,6 +295,12 @@ def main(argv: list[str] | None = None) -> int:
         return _run_summary(args)
     if args.command == "cohort":
         return _run_cohort(args)
-    if args.command == "manifest":
-        return _run_manifest(args)
-    return _run_verify(args.manifest)
+    try:
+        if args.command == "manifest":
+            return _run_manifest(args)
+        if args.command == "verify":
+            return _run_verify(args.manifest, args.root)
+        return _run_inspection(args)
+    except (OSError, ValueError) as exc:
+        print(f"nanocheck: {exc}", file=sys.stderr)
+        return 1
