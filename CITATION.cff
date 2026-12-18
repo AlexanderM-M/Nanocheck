@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use NanoCheck in your research, please cite this software."
+type: software
+title: NanoCheck
+authors:
+  - family-names: Miller-Michlits
+    given-names: Alexander
+    orcid: "https://orcid.org/0009-0001-9079-7548"
+    affiliation: "Medical University of Innsbruck"
+version: "0.4.0"
+date-released: 2026-12-17
+commit: "f515f09dc55650948765e38a9ef8cfbffd464561"
+license: MIT
+repository-code: "https://github.com/AlexanderM-M/Nanocheck"
+url: "https://github.com/AlexanderM-M/Nanocheck"
+abstract: >-
+  NanoCheck detects damaged files in Oxford Nanopore runs and inconsistencies
+  across POD5, BAM, FASTQ and sample sheets. It compares read identifiers
+  across formats and verifies file transfers against saved manifests.
+keywords:
+  - Oxford Nanopore
+  - quality control
+  - data integrity
+  - POD5
+  - BAM
+  - FASTQ
